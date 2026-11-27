@@ -1,0 +1,276 @@
+name: Build FanchmWrt plugin packages (apk)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ponwrt_ref:
+        description: pbs05/ponwrt 的分支或提交（默认 master，跟随最新内核）
+        required: false
+        default: master
+      target:
+        description: 目标平台（an7581 / an7583）
+        required: false
+        default: an7581
+      force:
+        description: 即使作者源码没变也强制重编
+        type: boolean
+        required: false
+        default: false
+  schedule:
+    # 每 6 小时看一次作者源码，有更新才重编（UTC）
+    - cron: '0 */6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fcm-plugins-${{ inputs.target || 'an7581' }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      fingerprint: ${{ steps.fp.outputs.fp }}
+    steps:
+      - name: Fingerprint upstream sources
+        id: fp
+        run: |
+          REF="${{ inputs.ponwrt_ref || 'master' }}"
+          FCM=$(git ls-remote https://github.com/destan19/ponwrt-fcm.git refs/heads/ponwrt26.10 | cut -f1)
+          FEED=$(git ls-remote https://github.com/fanchmwrt/fanchmwrt-packages.git HEAD | cut -f1)
+          # 把 ref 解析成具体提交，否则 master 这种名字永远不变，指纹就失效了
+          PON=$(git ls-remote https://github.com/pbs05/ponwrt.git "refs/heads/$REF" | cut -f1)
+          [ -n "$PON" ] || PON=$(git ls-remote https://github.com/pbs05/ponwrt.git "$REF" | cut -f1)
+          [ -n "$PON" ] || PON=$(git ls-remote https://github.com/pbs05/ponwrt.git HEAD | cut -f1)
+          FP="${FCM:0:12}-${FEED:0:12}-${PON:0:12}"
+          echo "fcm=$FCM" >> "$GITHUB_OUTPUT"
+          echo "feed=$FEED" >> "$GITHUB_OUTPUT"
+          echo "ponwrt=$PON" >> "$GITHUB_OUTPUT"
+          echo "fp=$FP" >> "$GITHUB_OUTPUT"
+          echo "pbs05/ponwrt $REF → ${PON:0:12}"
+
+      - name: Check whether this fingerprint was already built
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/fcm-marker
+          key: fcm-plugins-${{ steps.fp.outputs.fp }}
+          lookup-only: true
+
+      - name: Decide
+        id: decide
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force }}" = "true" ]; then
+            echo "手动触发且勾了强制重编"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ steps.cache.outputs.cache-hit }}" = "true" ]; then
+            echo "作者源码这一版已经编过，跳过"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "有更新，开始编"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  packages:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PONWRT_REF: ${{ inputs.ponwrt_ref || 'master' }}
+      TARGET: ${{ inputs.target || 'an7581' }}
+
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /opt/pipx /usr/share/swift /usr/share/miniconda \
+            /root/.cache /tmp/* /var/tmp/* || true
+          sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+          docker system prune -af --volumes || true
+          df -h /
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd zip
+          sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Clone ponwrt at the firmware commit
+        run: |
+          REF="${{ env.PONWRT_REF }}"
+          git init -q /tmp/pw
+          git -C /tmp/pw remote add origin https://github.com/pbs05/ponwrt.git
+
+          if git -C /tmp/pw fetch -q --depth=1 origin "$REF"; then
+            echo "直接取到 $REF"
+          else
+            # 短哈希不能直接 fetch，先从远端引用里找出完整 SHA
+            SHA=$(git ls-remote https://github.com/pbs05/ponwrt.git | awk '{print $1}' | grep -i "^${REF}" | head -1)
+            if [ -n "$SHA" ]; then
+              echo "解析到完整提交 $SHA"
+              git -C /tmp/pw fetch -q --depth=1 origin "$SHA"
+            else
+              echo "远端引用里没有 $REF，改用完整克隆再定位"
+              rm -rf /tmp/pwfull
+              git clone -q --filter=blob:none https://github.com/pbs05/ponwrt.git /tmp/pwfull
+              SHA=$(git -C /tmp/pwfull rev-list --all | grep -i "^${REF}" | head -1)
+              [ -n "$SHA" ] || { echo "::error::仓库里找不到 $REF"; exit 1; }
+              git -C /tmp/pwfull fetch -q --depth=1 origin "$SHA" || true
+              git -C /tmp/pwfull checkout -q "$SHA"
+              rm -rf /tmp/pw && mv /tmp/pwfull /tmp/pw
+              git -C /tmp/pw remote set-url origin https://github.com/pbs05/ponwrt.git
+            fi
+          fi
+          git -C /tmp/pw rev-parse -q --verify FETCH_HEAD >/dev/null && git -C /tmp/pw checkout -q FETCH_HEAD || true
+
+          # version.mk 依赖 git describe，打个 tag 防止版本号变成 unknown
+          git -C /tmp/pw tag -f v0.0.0-build >/dev/null 2>&1 || true
+          echo "ponwrt HEAD: $(git -C /tmp/pw rev-parse --short HEAD)"
+
+      - name: Drop in FanchmWrt packages and feed
+        run: |
+          # 内核模块 fwx、守护进程 fwxd、公共库都在 fcm 项目的 package/fcm 里
+          git clone -q --depth=1 --branch ponwrt26.10 --filter=blob:none --sparse \
+            https://github.com/destan19/ponwrt-fcm.git /tmp/fcm
+          git -C /tmp/fcm sparse-checkout set package/fcm >/dev/null
+          cp -r /tmp/fcm/package/fcm /tmp/pw/package/fcm
+          # 我们固件只跑 nftables/firewall4，没装 iptables；fwx 代码实际只用 nf_conntrack，
+          # 把依赖从 kmod-ipt-conntrack 改成 kmod-nf-conntrack，否则 Kconfig 会把 kmod-fwx 丢掉
+          sed -i 's|DEPENDS:=+kmod-ipt-conntrack|DEPENDS:=+kmod-nf-conntrack|' /tmp/pw/package/fcm/fwx/Makefile
+          grep -n 'DEPENDS' /tmp/pw/package/fcm/fwx/Makefile
+          find /tmp/pw/package/fcm -maxdepth 1 -mindepth 1 -type d -printf '  %f\n'
+
+          # LuCI 页面在 fanchmwrt 的独立 feed 里
+          cd /tmp/pw
+          grep -q "fanchmwrt" feeds.conf.default \
+            || echo "src-git fanchmwrt https://github.com/fanchmwrt/fanchmwrt-packages.git" >> feeds.conf.default
+          tail -2 feeds.conf.default
+
+      - name: Install feeds
+        run: |
+          cd /tmp/pw
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target
+        run: |
+          cd /tmp/pw
+          cp "configs/${{ env.TARGET }}.config" .config
+
+          enable_pkg() {
+            key="CONFIG_PACKAGE_$1"
+            sed -i "s|^# *${key} is not set$|${key}=y|" .config
+            grep -q "^${key}=y" .config || echo "${key}=y" >> .config
+          }
+          for p in kmod-fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
+                   luci-app-fwx-resources luci-app-fwx-appfilter luci-app-fwx-dashboard \
+                   luci-app-fwx-dashboard-setting luci-app-fwx-feature luci-app-fwx-firewall \
+                   luci-app-fwx-mac-blacklist luci-app-fwx-macfilter luci-app-fwx-network \
+                   luci-app-fwx-record luci-app-fwx-record-whitelist luci-app-fwx-session-stat \
+                   luci-app-fwx-system luci-app-fwx-traffic-stat luci-app-fwx-user \
+                   luci-app-fwx-user-record luci-app-fwx-wireless luci-app-fwx-app-center; do
+            enable_pkg "$p"
+          done
+
+          make defconfig
+          echo "目标内核：$(grep -m1 'LINUX_VERSION-6.18' include/kernel-version.mk | cut -d= -f2 | tr -d ' ' || true)"
+          grep -E "^CONFIG_PACKAGE_(kmod-fwx|fwxd|libfwx_common|luci-app-fwx)" .config | sed 's/=y//'
+
+          for p in kmod-fwx fwxd luci-app-fwx-dashboard luci-compat luci-lib-jsonc; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config || { echo "::error::$p 没能进 .config"; exit 1; }
+          done
+
+      - name: Build kernel (fwx module needs the exact same kernel)
+        run: |
+          cd /tmp/pw
+          make -j"$(nproc)" target/linux/compile || make -j"$(nproc)" target/compile
+
+      - name: Build plugin packages
+        run: |
+          cd /tmp/pw
+          PKGS="fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
+                 luci-app-fwx-resources luci-app-fwx-appfilter luci-app-fwx-dashboard \
+                 luci-app-fwx-dashboard-setting luci-app-fwx-feature luci-app-fwx-firewall \
+                 luci-app-fwx-mac-blacklist luci-app-fwx-macfilter luci-app-fwx-network \
+                 luci-app-fwx-record luci-app-fwx-record-whitelist luci-app-fwx-session-stat \
+                 luci-app-fwx-system luci-app-fwx-traffic-stat luci-app-fwx-user \
+                 luci-app-fwx-user-record luci-app-fwx-wireless luci-app-fwx-app-center"
+          for p in $PKGS; do
+            echo "=== $p"
+            make -j"$(nproc)" "package/$p/compile" || { echo "::error::编 $p 失败"; exit 1; }
+          done
+
+      - name: Collect apk and write install docs
+        run: |
+          cd /tmp/pw
+          OUT=/tmp/out/fcm-plugins
+          mkdir -p "$OUT/apk"
+          find bin/packages -name '*.apk' -exec cp -n {} "$OUT/apk/" \;
+          echo "== 收集到的包：$(ls "$OUT/apk" | wc -l) 个"
+          ls "$OUT/apk" | sort | head -40
+
+          for p in fwx fwxd libfwx_common luci-app-fwx-dashboard luci-app-fwx-appfilter luci-app-fwx-traffic-stat; do
+            ls "$OUT/apk" | grep -q "^${p}" || { echo "::error::缺少 $p 的 apk"; exit 1; }
+          done
+
+          {
+            echo "ponwrt commit: $(git -C /tmp/pw rev-parse --short HEAD)"
+            echo "kernel: $(grep -m1 'LINUX_VERSION-6.18' include/kernel-version.mk | cut -d= -f2 | tr -d ' ')"
+            echo "arch: $(grep -m1 '^CONFIG_TARGET_ARCH_PACKAGES' .config | cut -d= -f2)"
+            echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$OUT/build-info.txt"
+
+          echo "IyEvYmluL3NoCiMgRmFuY2htV3J0IOeuoeeQhuaPkuS7tuWuieijheiEmuacrO+8iGFwayDlm7rku7bkuJPnlKjvvIkKc2V0IC1lCkRJUj0kKGNkICIkKGRpcm5hbWUgIiQwIikiICYmIHB3ZCkKQVBLRElSPSIkRElSL2FwayIKS1ZFUj0kKHVuYW1lIC1yKQoKRVhQRUNUPSIiClsgLWYgIiRESVIvYnVpbGQtaW5mby50eHQiIF0gJiYgRVhQRUNUPSQoc2VkIC1uICdzL15rZXJuZWw6ICovL3AnICIkRElSL2J1aWxkLWluZm8udHh0IiB8IGhlYWQgLTEpCgplY2hvICLlvZPliY3lhoXmoLjvvJokS1ZFUiAgICAg5o+S5Lu25YyF55uu5b2V77yaJEFQS0RJUiIKZWNobyAi5omT5YyF5YaF5qC477yaJHtFWFBFQ1Q6LeacquefpX0iCmlmIFsgLW4gIiRFWFBFQ1QiIF0gJiYgWyAiJEtWRVIiICE9ICIkRVhQRUNUIiBdICYmIFsgIiRGT1JDRSIgIT0gIjEiIF07IHRoZW4KICBlY2hvCiAgZWNobyAi5YaF5qC45LiN5LiA6Ie077ya5o+S5Lu25piv5oyJICRFWFBFQ1Qg57yW55qE77yMZnd4LmtvIOijheS4iuWOu+S8miBpbnZhbGlkIG1vZHVsZSBmb3JtYXTjgIIiCiAgZWNobyAi6K+35Yi35Yiw5a+55bqU5YaF5qC455qE5Zu65Lu25YaN6KOF77yb56Gu5a6e6KaB56Gs6KOF5bCxIEZPUkNFPTEgc2ggaW5zdGFsbC5zaCIKICBleGl0IDEKZmkKY29tbWFuZCAtdiBhcGsgPi9kZXYvbnVsbCAyPiYxIHx8IHsgZWNobyAi5q2k5Zu65Lu25LiN5pivIGFwayDljIXnrqHnkIblmajvvIzmnKzohJrmnKzkuI3pgILnlKgiOyBleGl0IDE7IH0KbHMgIiRBUEtESVIiLyouYXBrID4vZGV2L251bGwgMj4mMSB8fCB7IGVjaG8gImFwayDnm67lvZXph4zmsqHmnInljIXmlofku7YiOyBleGl0IDE7IH0KClBLR1M9Imttb2QtZnd4IGZ3eGQgbGliZnd4X2NvbW1vbiBcCmx1Y2ktYXBwLWZ3eC1yZXNvdXJjZXMgbHVjaS1hcHAtZnd4LWFwcGZpbHRlciBsdWNpLWFwcC1md3gtZGFzaGJvYXJkIFwKbHVjaS1hcHAtZnd4LWRhc2hib2FyZC1zZXR0aW5nIGx1Y2ktYXBwLWZ3eC1mZWF0dXJlIGx1Y2ktYXBwLWZ3eC1maXJld2FsbCBcCmx1Y2ktYXBwLWZ3eC1tYWNmaWx0ZXIgbHVjaS1hcHAtZnd4LW1hYy1ibGFja2xpc3QgbHVjaS1hcHAtZnd4LW5ldHdvcmsgXApsdWNpLWFwcC1md3gtcmVjb3JkIGx1Y2ktYXBwLWZ3eC1yZWNvcmQtd2hpdGVsaXN0IGx1Y2ktYXBwLWZ3eC1zZXNzaW9uLXN0YXQgXApsdWNpLWFwcC1md3gtc3lzdGVtIGx1Y2ktYXBwLWZ3eC10cmFmZmljLXN0YXQgbHVjaS1hcHAtZnd4LXVzZXIgXApsdWNpLWFwcC1md3gtdXNlci1yZWNvcmQgbHVjaS1hcHAtZnd4LXdpcmVsZXNzIGx1Y2ktYXBwLWZ3eC1hcHAtY2VudGVyIgoKaWYgWyAtZiAiJEFQS0RJUi9BUEtJTkRFWC50YXIuZ3oiIF07IHRoZW4KICBlY2hvICI9PSDkvb/nlKjmnKzlnLDku5PlupPvvIjlj6roo4Xmj5Lku7bvvIzkvp3otZbmjInpnIDooaXpvZDvvIkiCiAgU0lNPSJhcGsgYWRkIC0tc2ltdWxhdGUgLS1hbGxvdy11bnRydXN0ZWQgLS1yZXBvc2l0b3J5ICRBUEtESVIiCiAgSU5TPSJhcGsgYWRkIC0tYWxsb3ctdW50cnVzdGVkIC0tcmVwb3NpdG9yeSAkQVBLRElSIgplbHNlCiAgZWNobyAiPT0g5rKh5pyJ5pys5Zyw57Si5byV77yM6YCA5YyW5Li65LiA5qyh5oCn5a6J6KOF5Y6L57yp5YyF6YeM55qE5YWo6YOo5YyF77yI5Y+v6IO96KaG55uW5Z+656GA5YyF77yM5rOo5oSP55yL6aKE5ryU77yJIgogIFNJTT0iYXBrIGFkZCAtLXNpbXVsYXRlIC0tYWxsb3ctdW50cnVzdGVkIC0tZm9yY2Utb3ZlcndyaXRlIgogIElOUz0iYXBrIGFkZCAtLWFsbG93LXVudHJ1c3RlZCAtLWZvcmNlLW92ZXJ3cml0ZSIKZmkKCmVjaG8KZWNobyAiPT0g6aKE5ryU77yI5LiN5Lya5pS55Yqo57O757uf77yJIgppZiBbIC1mICIkQVBLRElSL0FQS0lOREVYLnRhci5neiIgXTsgdGhlbgogICRTSU0gJFBLR1MgfHwgdHJ1ZQplbHNlCiAgJFNJTSAiJEFQS0RJUiIvKi5hcGsgfHwgdHJ1ZQpmaQoKZWNobwplY2hvICLlpoLmnpzkuIrpnaLmmL7npLropoHmm7/mjaIgbHVjaS1iYXNlIC8gcnBjZCAvIHVodHRwZCDov5nnsbvln7rnoYDljIXvvIzlhYjnnIvmuIXmpZrniYjmnKzlho3lhrPlrprvvIhDdHJsK0Mg5Lit5q2i77yJIgpwcmludGYgIue7p+e7reWuieijhe+8n1t5L05dICIKcmVhZCAtciBhbnMKWyAiJGFucyIgPSAieSIgXSB8fCBbICIkYW5zIiA9ICJZIiBdIHx8IHsgZWNobyAi5bey5Y+W5raIIjsgZXhpdCAwOyB9CgplY2hvCmVjaG8gIj09IOW8gOWni+WuieijhSIKaWYgWyAtZiAiJEFQS0RJUi9BUEtJTkRFWC50YXIuZ3oiIF07IHRoZW4KICAkSU5TICRQS0dTCmVsc2UKICAkSU5TICIkQVBLRElSIi8qLmFwawpmaQoKL2V0Yy9pbml0LmQvZnd4ZCBlbmFibGUgMj4vZGV2L251bGwgfHwgdHJ1ZQovZXRjL2luaXQuZC9md3hkIHJlc3RhcnQgMj4vZGV2L251bGwgfHwgdHJ1ZQovZXRjL2luaXQuZC9ycGNkIHJlc3RhcnQgMj4vZGV2L251bGwgfHwgdHJ1ZQovZXRjL2luaXQuZC91aHR0cGQgcmVzdGFydCAyPi9kZXYvbnVsbCB8fCB0cnVlCgplY2hvCmVjaG8gIuWuieijheWujOaIkOOAguiHquajgO+8miIKbHNtb2QgMj4vZGV2L251bGwgfCBncmVwIC13IGZ3eCB8fCBlY2hvICIgICEgZnd4IOaooeWdl+ayoeacieWKoOi9ve+8iOWGheaguOeJiOacrOWPr+iDveS4jeWMuemFje+8iSIKcHMgMj4vZGV2L251bGwgfCBncmVwIC13IGZ3eGQgfCBncmVwIC12IGdyZXAgfHwgZWNobyAiICAhIGZ3eGQg6L+b56iL5rKh5pyJ6L+Q6KGMIgplY2hvICLph43mlrDnmbvlvZUgTHVDSe+8jOiPnOWNlemHjOS8muWHuueOsCBGYW5jaG1XcnQg55u45YWz6aG16Z2i44CCIgo=" | base64 -d > "$OUT/install.sh"
+          chmod +x "$OUT/install.sh"
+          echo "IyBGYW5jaG1XcnQg566h55CG5o+S5Lu277yIYXBrIOeJiO+8iQoK5LuOIFtkZXN0YW4xOS9wb253cnQtZmNtXShodHRwczovL2dpdGh1Yi5jb20vZGVzdGFuMTkvcG9ud3J0LWZjbSkg55qE5Luj56CB57yW5Ye65p2l55qE54us56uL5o+S5Lu25YyF77yM6KOF5Yiw546w5pyJ5Zu65Lu25LiK5Y2z5Y+v77yM5LiN55So6YeN5paw5Yi35py644CCCgrpgILnlKjmnaHku7bvvJoKCi0g5Zu65Lu25YaF5qC45b+F6aG75piv5YyF6YeMIGBidWlsZC1pbmZvLnR4dGAg6K6w5b2V55qE6YKj5LiA54mI77yI6ISa5pys5Lya5a+55q+UIGB1bmFtZSAtcmDvvIzkuI3kuIDoh7Tnm7TmjqXmi5Lnu53lronoo4XvvIwKICDnoa7pnIDnoazoo4XnlKggYEZPUkNFPTEgc2ggaW5zdGFsbC5zaGDvvIkKLSDlm7rku7bkvb/nlKggYXBrIOWMheeuoeeQhuWZqO+8iGBhcGsgLS12ZXJzaW9uYCDmnInovpPlh7rvvIkKCiMjIOWuieijhQoKYGBgc2gKdW56aXAgZmNtLXBsdWdpbnMtYW43NTgxLnppcApjZCBmY20tcGx1Z2lucwpzaCBpbnN0YWxsLnNoCmBgYAoK6ISa5pys5YWI5YGaIGAtLXNpbXVsYXRlYCDpooTmvJTvvIzliJflh7ropoHlronoo4Uv5pu/5o2i55qE5YyF77yb56Gu6K6k6L6T5YWlIHkg5ZCO5omN55yf5q2j5a6J6KOF77yM54S25ZCO5ZCv55SoIGZ3eGTjgIHph43lkK8gcnBjZCDlkowgdWh0dHBk44CCCgroo4Xlrozph43mlrDnmbvlvZUgTHVDSe+8jOiPnOWNlemHjOS8muWHuueOsO+8muW6lOeUqOS4reW/g+OAgeS4iue9keihjOS4uueuoeeQhuOAgeWuoeiuoeiusOW9leOAgee7iOerry/nlKjmiLfjgIHmtYHph4/nu5/orqHjgIHkvJror53nu5/orqHjgIFNQUMg6L+H5rukL+m7keWQjeWNleOAgemYsueBq+WimeOAgee9kee7nC/ml6Dnur/orr7nva7jgIHns7vnu5/orr7nva7nrYnpobXpnaLjgIIKCiMjIOWNuOi9vQoKYGBgc2gKYXBrIGRlbCBmd3hkIGx1Y2ktYXBwLWZ3eC1kYXNoYm9hcmQgbHVjaS1hcHAtZnd4LWFwcGZpbHRlciBsdWNpLWFwcC1md3gtZGFzaGJvYXJkLXNldHRpbmcgXAogIGx1Y2ktYXBwLWZ3eC1mZWF0dXJlIGx1Y2ktYXBwLWZ3eC1maXJld2FsbCBsdWNpLWFwcC1md3gtbWFjLWJsYWNrbGlzdCBsdWNpLWFwcC1md3gtbWFjZmlsdGVyIFwKICBsdWNpLWFwcC1md3gtbmV0d29yayBsdWNpLWFwcC1md3gtcmVjb3JkIGx1Y2ktYXBwLWZ3eC1yZWNvcmQtd2hpdGVsaXN0IGx1Y2ktYXBwLWZ3eC1zZXNzaW9uLXN0YXQgXAogIGx1Y2ktYXBwLWZ3eC1zeXN0ZW0gbHVjaS1hcHAtZnd4LXRyYWZmaWMtc3RhdCBsdWNpLWFwcC1md3gtdXNlciBsdWNpLWFwcC1md3gtdXNlci1yZWNvcmQgXAogIGx1Y2ktYXBwLWZ3eC13aXJlbGVzcyBsdWNpLWFwcC1md3gtYXBwLWNlbnRlcgpgYGAKCiMjIOazqOaEjwoKLSBgZnd4YCDmmK/lhoXmoLjmqKHlnZfvvIzlm7rku7bmjaLlhoXmoLjniYjmnKzlkI7lv4XpobvnlKjlkIzniYjmnKzph43nvJbvvIzlkKbliJkgYGluc21vZGAg5oqlIGBpbnZhbGlkIG1vZHVsZSBmb3JtYXRg44CCCi0g5pys5YyF5rKh5pyJ5YyF5ZCrIGZhc3RuYXQg6aG16Z2i77yI5a6D5L6d6LWW55qEIGBrbW9kLXNob3J0Y3V0LWZlYCDlnKjnjrDmnIkgZmVlZCDph4zkuI3lrZjlnKjvvInjgIIKLSDoi6Xoo4XlrozpobXpnaIgNDA0L+eZveWxj++8jOajgOafpSBgYXBrIGxpc3QgbHVjaS1jb21wYXRgIOaYr+WQpuijheS4iu+8jOW5tua4hemZpOa1j+iniOWZqOe8k+WtmOOAggo=" | base64 -d > "$OUT/README.md"
+          HOSTAPK=$(find staging_dir -type f -name apk -perm -u+x 2>/dev/null | head -1)
+          if [ -n "$HOSTAPK" ]; then
+            ARCH=$(grep -m1 '^CONFIG_TARGET_ARCH_PACKAGES' .config | cut -d= -f2 | tr -d '"')
+            "$HOSTAPK" index --rewrite-arch "$ARCH" -o "$OUT/apk/APKINDEX.tar.gz" "$OUT/apk"/*.apk \
+              && echo "已生成 APKINDEX（$ARCH）" \
+              || echo "::warning::APKINDEX 生成失败，安装脚本会退化为整包安装"
+          else
+            echo "::warning::没找到 host 端 apk，跳过索引生成"
+          fi
+          ls -l "$OUT"
+
+          cd /tmp/out
+          KV=$(grep -m1 'LINUX_VERSION-6.18' include/kernel-version.mk | cut -d= -f2 | tr -d ' ')
+          zip -qr "/tmp/fcm-plugins-${{ env.TARGET }}-${KV}.zip" fcm-plugins
+          tar -czf "/tmp/fcm-plugins-${{ env.TARGET }}-${KV}.tar.gz" fcm-plugins
+          ls -lh /tmp/fcm-plugins-*
+
+      - name: Mark sources as built
+        run: |
+          mkdir -p /tmp/fcm-marker
+          echo "${{ needs.check.outputs.fingerprint }}" > /tmp/fcm-marker/stamp
+
+      - name: Save fingerprint cache
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/fcm-marker
+          key: fcm-plugins-${{ needs.check.outputs.fingerprint }}
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: fcm-plugins-${{ env.TARGET }}
+          path: |
+            /tmp/fcm-plugins-*.zip
+            /tmp/fcm-plugins-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
