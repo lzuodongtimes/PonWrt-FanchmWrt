@@ -21,7 +21,7 @@ on:
     - cron: '0 */6 * * *'
 
 permissions:
-  contents: read
+  contents: write   # 要往 Releases 传产物
 
 concurrency:
   group: fcm-plugins-${{ inputs.target || 'an7581' }}
@@ -264,6 +264,32 @@ jobs:
         with:
           path: /tmp/fcm-marker
           key: fcm-plugins-${{ needs.check.outputs.fingerprint }}
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd /tmp/pw
+          KV=$(grep -m1 'LINUX_VERSION-6.18' include/kernel-version.mk | cut -d= -f2 | tr -d ' ')
+          TAG="fcm-plugins-${{ env.TARGET }}-${KV}"
+          NOTES=/tmp/notes.md
+          {
+            cat /tmp/out/fcm-plugins/build-info.txt
+            echo "包数量：$(ls /tmp/out/fcm-plugins/apk/*.apk | wc -l)"
+            echo
+            echo "安装：解压后 sh install.sh（脚本会先对比内核版本再装）"
+          } > "$NOTES"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "已有 $TAG，覆盖里面的产物"
+            gh release upload "$TAG" /tmp/fcm-plugins-*.zip /tmp/fcm-plugins-*.tar.gz --clobber
+            gh release edit "$TAG" --notes-file "$NOTES" --latest
+          else
+            gh release create "$TAG" /tmp/fcm-plugins-*.zip /tmp/fcm-plugins-*.tar.gz \
+              --title "FanchmWrt 插件 ${{ env.TARGET }} / 内核 ${KV}" \
+              --notes-file "$NOTES" --latest
+          fi
+          gh release view "$TAG" --json name,assets --jq '.name, (.assets[].name)' || true
 
       - name: Upload bundle
         uses: actions/upload-artifact@v4
