@@ -1,0 +1,123 @@
+name: Build FanchmWrt plugin packages (apk) · 串行修复版
+
+on:
+  workflow_dispatch:
+    inputs:
+      ponwrt_ref:
+        description: pbs05/ponwrt 的分支或提交（默认 master，跟随最新内核）
+        required: false
+        default: master
+      target:
+        description: 目标平台（an7581 / an7583）
+        required: false
+        default: an7581
+  push:
+    # 只在改本工作流文件时自动跑，平时 push 源码不触发
+    paths:
+      - '.github/workflows/build-fcm-run.yml'
+
+permissions:
+  contents: write   # 要往 Releases 传产物
+
+concurrency:
+  group: fcm-run-${{ inputs.target || 'an7581' }}
+  cancel-in-progress: false
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PONWRT_REF: ${{ inputs.ponwrt_ref || 'master' }}
+      TARGET: ${{ inputs.target || 'an7581' }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Run recipe steps（包编译失败时自动单线程 V=s 重跑并打印日志）
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import os, subprocess, sys, urllib.request, yaml
+
+          RECIPE = ("https://raw.githubusercontent.com/lzuodongtimes/PonWrt-FanchmWrt/"
+                    "main/.github/workflows/build-fcm-plugins.yml")
+          REF = os.environ.get("PONWRT_REF") or "master"
+          TGT = os.environ.get("TARGET") or "an7581"
+          TOK = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+          DRY = os.environ.get("FCM_DRY") == "1"
+
+          OPEN = "$" + "{{"
+          CLOSE = "}"
+          SUBS = {
+              OPEN + " env.PONWRT_REF }}": REF,
+              OPEN + " env.TARGET }}": TGT,
+              OPEN + " inputs.ponwrt_ref || 'master' }}": REF,
+              OPEN + " inputs.target || 'an7581' }}": TGT,
+              OPEN + " secrets.GITHUB_TOKEN }}": TOK,
+              OPEN + " needs.check.outputs.fingerprint }}": "manual",
+          }
+
+          OLD = '  make -j"$(nproc)" "package/$p/compile" || { echo "::error::编 $p 失败"; exit 1; }'
+          NEW_LINES = [
+              '  : > /tmp/pkg.log',
+              '  if ! make -j"$(nproc)" "package/$p/compile" >> /tmp/pkg.log 2>&1; then',
+              '    echo "::warning::$p 并行编译失败，改单线程 V=s 重跑取详细错误"',
+              '    if ! make -j1 "package/$p/compile" V=s >> /tmp/pkg.log 2>&1; then',
+              '      echo "::error::编 $p 失败"',
+              '      tail -n 80 /tmp/pkg.log',
+              '      exit 1',
+              '    fi',
+              '  fi',
+          ]
+          NEW = "\n".join(NEW_LINES)
+
+          raw = urllib.request.urlopen(RECIPE, timeout=30).read().decode()
+          recipe = yaml.safe_load(raw)
+          steps = [s for s in recipe["jobs"]["packages"]["steps"] if s.get("run")]
+          if not steps:
+              sys.exit("recipe 里没有可执行的 run 步骤")
+          print("recipe 步骤数：%d" % len(steps))
+
+          def dump():
+              cmds = [
+                  "tail -n 120 /tmp/pkg.log 2>/dev/null || true",
+                  "cd /tmp/pw && ls -la logs/package 2>/dev/null || true",
+                  "cd /tmp/pw && find logs -name '*.txt' -size +0c 2>/dev/null | tail -12 | "
+                  "while read -r f; do echo \"=== $f\"; tail -60 \"$f\"; done",
+                  "cd /tmp/pw && for d in build_dir/target-*/libffi-3.8.0; do [ -d \"$d\" ] && "
+                  "{ echo \"=== $d\"; ls -la \"$d\" | head -20; tail -80 \"$d/config.log\" 2>/dev/null; }; done",
+              ]
+              for c in cmds:
+                  subprocess.run(c, shell=True)
+
+          os.makedirs("/tmp/recipe", exist_ok=True)
+          patched = 0
+          for i, s in enumerate(steps):
+              body = s["run"]
+              for k, v in SUBS.items():
+                  body = body.replace(k, v)
+              if OLD in body:
+                  body = body.replace(OLD, NEW)
+                  patched += 1
+              if OPEN in body:
+                  sys.exit("步骤 %s 里还有未替换的表达式：%s" % (s["name"], body[:200]))
+              path = "/tmp/recipe/step%02d.sh" % i
+              with open(path, "w", encoding="utf-8") as fh:
+                  fh.write(body + "\n")
+              env = os.environ.copy()
+              for k, v in (s.get("env") or {}).items():
+                  for a, b in SUBS.items():
+                      v = str(v).replace(a, b)
+                  env[str(k)] = str(v)
+              print("\n===== [%02d/%02d] %s" % (i + 1, len(steps), s["name"]), flush=True)
+              if DRY:
+                  r = subprocess.run(["bash", "-n", path], env=env)
+                  if r.returncode:
+                      sys.exit("语法错误：%s" % path)
+                  continue
+              r = subprocess.run(["bash", "-eo", "pipefail", path], env=env)
+              if r.returncode:
+                  print("::error::步骤失败：%s（exit %d）" % (s["name"], r.returncode), flush=True)
+                  dump()
+                  sys.exit(r.returncode)
+          print("\n全部步骤完成，包编译补丁命中：%d 处" % patched, flush=True)
+          PY
