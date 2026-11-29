@@ -89,6 +89,24 @@ jobs:
               for c in cmds:
                   subprocess.run(c, shell=True)
 
+          def patch_libffi():
+              import pathlib
+              mk = pathlib.Path("/tmp/pw/package/libs/libffi/Makefile")
+              if not mk.exists():
+                  print("找不到 libffi Makefile，跳过")
+                  return
+              s = mk.read_text()
+              tab = "\t"
+              bad = (tab + "$(CP) \\\n" + tab + tab + "$(PKG_BUILD_DIR)/$(GNU_TARGET_NAME)*/fficonfig.h \\\n"
+                     + tab + tab + "$(1)/usr/include/\n")
+              good = (tab + "@cfg=$$(find $(PKG_BUILD_DIR) -name fficonfig.h -print -quit); \\\n"
+                      + tab + "if [ -n \"$$cfg\" ]; then $(CP) \"$$cfg\" $(1)/usr/include/; fi\n")
+              if bad in s:
+                  mk.write_text(s.replace(bad, good, 1))
+                  print("已修 libffi InstallDev 里 fficonfig.h 的路径匹配")
+              else:
+                  print("libffi Makefile 未匹配到原行，跳过（可能是上游已改）")
+
           RDIR = os.path.join(os.environ.get("GITHUB_WORKSPACE") or os.getcwd(), ".recipe")
           os.makedirs(RDIR, exist_ok=True)
           patched = 0
@@ -101,6 +119,8 @@ jobs:
                   patched += 1
               if OPEN in body:
                   sys.exit("步骤 %s 里还有未替换的表达式：%s" % (s["name"], body[:200]))
+              if s["name"].startswith("Build plugin packages"):
+                  patch_libffi()
               path = os.path.join(RDIR, "step%02d.sh" % i)
               with open(path, "w", encoding="utf-8") as fh:
                   fh.write(body + "\n")
