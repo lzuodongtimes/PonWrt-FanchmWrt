@@ -199,11 +199,11 @@ jobs:
           cd /tmp/pw
           # 内核和 kmod 都用 OpenWrt 自己编的 host 工具 + 交叉 gcc。
           # 之前直接 make target/linux/compile，这时 staging_dir 还是空的，内核一进
-          # prepare 就找不到交叉编译器和解压工具，报 target/linux failed to build。
+          # prepare 就找不到交叉编译器/解压工具，报 target/linux failed to build。
           make -j"$(nproc)" tools/install
           make -j"$(nproc)" toolchain/install
-          ls staging_dir/host/bin | head -5
-          ls staging_dir/toolchain-*/bin/*-gcc
+          ls staging_dir/host/bin | head -5 || true
+          ls staging_dir/toolchain-*/bin/ | grep -m1 gcc || true
 
       - name: Build kernel (fwx module needs the exact same kernel)
         run: |
@@ -248,9 +248,99 @@ jobs:
             echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > "$OUT/build-info.txt"
 
-          KEEP
+          cat > "$OUT/install.sh" <<'EOS'
+          #!/bin/sh
+          # FanchmWrt 插件包安装脚本（apk 体系）
+          set -e
+          DIR=$(cd "$(dirname "$0")" && pwd)
+          APKDIR="$DIR/apk"
+          KVER=$(uname -r)
+          EXPECT=""
+          [ -f "$DIR/build-info.txt" ] && EXPECT=$(sed -n 's/^kernel: *//p' "$DIR/build-info.txt" | head -1)
+
+          echo "当前内核：$KVER    插件包目录：$APKDIR"
+          echo "打包内核：${EXPECT:-未知}"
+          if [ -n "$EXPECT" ] && [ "$KVER" != "$EXPECT" ] && [ "$FORCE" != "1" ]; then
+            echo
+            echo "内核不一致：fwx.ko 是按 $EXPECT 编的，硬装会报 invalid module format。"
+            echo "请刷到同内核固件再装；确实要硬装就 FORCE=1 sh install.sh"
+            exit 1
+          fi
+          command -v apk >/dev/null 2>&1 || { echo "这台设备不是 apk 包管理器，本脚本不适用"; exit 1; }
+
+          PKGS="kmod-fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
+          luci-app-fwx-resources luci-app-fwx-appfilter luci-app-fwx-dashboard \
+          luci-app-fwx-dashboard-setting luci-app-fwx-feature luci-app-fwx-firewall \
+          luci-app-fwx-mac-blacklist luci-app-fwx-macfilter luci-app-fwx-network \
+          luci-app-fwx-record luci-app-fwx-record-whitelist luci-app-fwx-session-stat \
+          luci-app-fwx-system luci-app-fwx-traffic-stat luci-app-fwx-user \
+          luci-app-fwx-user-record luci-app-fwx-wireless luci-app-fwx-app-center"
+
+          if [ -f "$APKDIR/APKINDEX.tar.gz" ]; then
+            echo "== 用本地仓库索引，只装这些插件，依赖按需拉"
+            SIM="apk add --simulate --allow-untrusted --repository $APKDIR"
+            INS="apk add --allow-untrusted --repository $APKDIR"
+          else
+            echo "== 没有索引，退化为一次性装压缩包里的全部 apk（可能覆盖基础包，先看预演）"
+            SIM="apk add --simulate --allow-untrusted --force-overwrite"
+            INS="apk add --allow-untrusted --force-overwrite"
+          fi
+
+          echo
+          echo "== 预演（不动系统）"
+          if [ -f "$APKDIR/APKINDEX.tar.gz" ]; then $SIM $PKGS || true; else $SIM "$APKDIR"/*.apk || true; fi
+
+          printf "继续安装？[y/N] "
+          read -r ans
+          [ "$ans" = "y" ] || [ "$ans" = "Y" ] || { echo "已取消"; exit 0; }
+
+          echo "== 开始安装"
+          if [ -f "$APKDIR/APKINDEX.tar.gz" ]; then $INS $PKGS; else $INS "$APKDIR"/*.apk; fi
+          /etc/init.d/fwxd enable 2>/dev/null || true
+          /etc/init.d/fwxd restart 2>/dev/null || true
+          /etc/init.d/rpcd restart 2>/dev/null || true
+          /etc/init.d/uhttpd restart 2>/dev/null || true
+          echo "安装完成，自检："
+          lsmod 2>/dev/null | grep -w fwx || echo "  ! fwx 模块没加载（多半是内核版本不配套）"
+          ps 2>/dev/null | grep -w fwxd | grep -v grep || echo "  ! fwxd 没在跑"
+          echo "重新登录 LuCI，菜单里应该出现 FanchmWrt 相关页面。"
+          EOS
+          sed -i 's/^          //' "$OUT/install.sh"
           chmod +x "$OUT/install.sh"
-          KEEP2
+
+          cat > "$OUT/README.md" <<'EOS'
+          # FanchmWrt 管理插件（apk 版）
+
+          从 [destan19/ponwrt-fcm](https://github.com/destan19/ponwrt-fcm) 的代码编出来的独立插件包，装到现有固件上即可，不用重新刷机。
+
+          ## 用法
+
+          ```
+          unzip fcm-plugins-an7581.zip
+          cd fcm-plugins
+          sh install.sh
+          ```
+
+          脚本先对比 `build-info.txt` 里记的内核版本和 `uname -r`，不一致就拒绝安装（apk 会报 invalid module format）；确实要硬装用 `FORCE=1 sh install.sh`。脚本先跑 `--simulate` 预演，输 y 才真装，装完自动起 fwxd、重启 rpcd 和 uhttpd。
+
+          ## 卸载
+
+          ```
+          apk del fwxd luci-app-fwx-dashboard luci-app-fwx-appfilter luci-app-fwx-dashboard-setting \
+            luci-app-fwx-feature luci-app-fwx-firewall luci-app-fwx-mac-blacklist luci-app-fwx-macfilter \
+            luci-app-fwx-network luci-app-fwx-record luci-app-fwx-record-whitelist luci-app-fwx-session-stat \
+            luci-app-fwx-system luci-app-fwx-traffic-stat luci-app-fwx-user luci-app-fwx-user-record \
+            luci-app-fwx-wireless luci-app-fwx-app-center
+          ```
+
+          ## 注意
+
+          - `fwx` 是内核模块，固件换内核版本后必须用同版本重新编。
+          - 本包不含 fastnat 页面（它依赖的 `kmod-shortcut-fe` 在当前 feed 里不存在）。
+          - 装完页面 404，先确认 `apk list luci-compat` 装上了，再清浏览器缓存。
+          EOS
+          sed -i 's/^          //' "$OUT/README.md"
+
           HOSTAPK=$(find staging_dir -type f -name apk -perm -u+x 2>/dev/null | head -1)
           if [ -n "$HOSTAPK" ]; then
             ARCH=$(grep -m1 '^CONFIG_TARGET_ARCH_PACKAGES' .config | cut -d= -f2 | tr -d '"')
