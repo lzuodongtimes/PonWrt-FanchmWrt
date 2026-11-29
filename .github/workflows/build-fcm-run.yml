@@ -99,8 +99,9 @@ jobs:
               tab = "\t"
               bad = (tab + "$(CP) \\\n" + tab + tab + "$(PKG_BUILD_DIR)/$(GNU_TARGET_NAME)*/fficonfig.h \\\n"
                      + tab + tab + "$(1)/usr/include/\n")
-              good = (tab + "@cfg=$$(find $(PKG_BUILD_DIR) -name fficonfig.h -print -quit); \\\n"
-                      + tab + "if [ -n \"$$cfg\" ]; then $(CP) \"$$cfg\" $(1)/usr/include/; fi\n")
+              good = (tab + "$(CP) $(shell find $(PKG_BUILD_DIR) -name fficonfig.h -print -quit) $(1)/usr/include/\n"
+                      + tab + "@ls $(1)/usr/include/fficonfig.h >/dev/null 2>&1 || "
+                      + "{ echo \"!! libffi: fficonfig.h 没找到，InstallDev 失败\"; exit 1; }\n")
               if bad in s:
                   mk.write_text(s.replace(bad, good, 1))
                   print("已修 libffi InstallDev 里 fficonfig.h 的路径匹配")
