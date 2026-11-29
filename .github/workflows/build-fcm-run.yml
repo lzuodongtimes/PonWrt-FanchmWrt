@@ -108,6 +108,36 @@ jobs:
               else:
                   print("libffi Makefile 未匹配到原行，跳过（可能是上游已改）")
 
+          KPATCH = ("https://raw.githubusercontent.com/destan19/ponwrt-fcm/ponwrt26.10/"
+                    "target/linux/generic/hack-6.18/951-fwx-nf-conn-struct-user-hook.patch")
+
+          def drop_kernel_patch():
+              import pathlib
+              base = pathlib.Path("/tmp/pw/target/linux/generic")
+              if not base.is_dir():
+                  sys.exit("没有 target/linux/generic，无法投放 fwx 内核补丁")
+              dst = base / "hack-6.18"
+              if not dst.is_dir():
+                  cand = sorted(p for p in base.glob("hack-6.*") if p.is_dir())
+                  if not cand:
+                      sys.exit("找不到 hack-6.x 目录")
+                  dst = cand[-1]
+              data = urllib.request.urlopen(KPATCH, timeout=30).read()
+              if b"fwx_data" not in data or b"nf_fwx_user_conn_del" not in data:
+                  sys.exit("fwx 内核补丁内容异常，阻止继续")
+              (dst / "951-fwx-nf-conn-struct-user-hook.patch").write_bytes(data)
+              print("已投放 fwx 内核补丁 -> %s（%d 字节）" % (dst, len(data)))
+
+          def check_kernel_fwx():
+              import glob
+              hits = glob.glob("/tmp/pw/build_dir/target-*/linux-*/include/net/netfilter/nf_conntrack.h")
+              if not hits:
+                  print("::warning::没找到内核源码树，跳过 fwx_data 校验")
+                  return
+              if not any("fwx_data" in open(h, encoding="utf-8", errors="ignore").read() for h in hits):
+                  sys.exit("内核补丁没生效：nf_conntrack.h 里没有 fwx_data")
+              print("内核已包含 nf_conn.fwx_data，fwx 模块可以编译")
+
           RDIR = os.path.join(os.environ.get("GITHUB_WORKSPACE") or os.getcwd(), ".recipe")
           os.makedirs(RDIR, exist_ok=True)
           patched = 0
@@ -136,7 +166,11 @@ jobs:
                   if r.returncode:
                       sys.exit("语法错误：%s" % path)
                   continue
+              if s["name"].startswith("Build kernel"):
+                  drop_kernel_patch()
               r = subprocess.run(["bash", "-eo", "pipefail", path], env=env)
+              if not r.returncode and s["name"].startswith("Build kernel"):
+                  check_kernel_fwx()
               if r.returncode:
                   print("::error::步骤失败：%s（exit %d）" % (s["name"], r.returncode), flush=True)
                   dump()
