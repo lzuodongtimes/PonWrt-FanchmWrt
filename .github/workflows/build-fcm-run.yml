@@ -89,7 +89,8 @@ jobs:
               for c in cmds:
                   subprocess.run(c, shell=True)
 
-          os.makedirs("/tmp/recipe", exist_ok=True)
+          RDIR = os.path.join(os.environ.get("GITHUB_WORKSPACE") or os.getcwd(), ".recipe")
+          os.makedirs(RDIR, exist_ok=True)
           patched = 0
           for i, s in enumerate(steps):
               body = s["run"]
@@ -100,7 +101,7 @@ jobs:
                   patched += 1
               if OPEN in body:
                   sys.exit("步骤 %s 里还有未替换的表达式：%s" % (s["name"], body[:200]))
-              path = "/tmp/recipe/step%02d.sh" % i
+              path = os.path.join(RDIR, "step%02d.sh" % i)
               with open(path, "w", encoding="utf-8") as fh:
                   fh.write(body + "\n")
               env = os.environ.copy()
