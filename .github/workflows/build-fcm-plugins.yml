@@ -16,6 +16,10 @@ on:
         type: boolean
         required: false
         default: false
+  push:
+    # 改本工作流时自动跑一次，验证流水线本身
+    paths:
+      - '.github/workflows/build-fcm-plugins.yml'
   schedule:
     # 每 6 小时看一次作者源码，有更新才重编（UTC）
     - cron: '0 */6 * * *'
@@ -80,7 +84,7 @@ jobs:
     timeout-minutes: 360
     env:
       PONWRT_REF: ${{ inputs.ponwrt_ref || 'master' }}
-      TARGET: ${{ inputs.target || 'an7581' }}
+      FW_TARGET: ${{ inputs.target || 'an7581' }}
 
     steps:
       - name: Free up disk space
@@ -141,6 +145,30 @@ jobs:
           git -C /tmp/pw tag -f v0.0.0-build >/dev/null 2>&1 || true
           echo "ponwrt HEAD: $(git -C /tmp/pw rev-parse --short HEAD)"
 
+      - name: Harden libffi InstallDev (fficonfig.h copy must never break the build)
+        run: |
+          cd /tmp/pw
+          python3 - <<'PY'
+          p = "package/libs/libffi/Makefile"
+          lines = open(p).read().splitlines(True)
+          hit = None
+          for i, l in enumerate(lines):
+              if "GNU_TARGET_NAME)*/fficonfig.h" in l:
+                  hit = i
+                  break
+          if hit is None:
+              print("libffi InstallDev 里没有 fficonfig.h 拷贝行，跳过")
+          else:
+              assert "$(CP)" in lines[hit-1], lines[hit-1]
+              repl = "\tsh -c 'cp -fpR \"$(PKG_BUILD_DIR)\"/*/fficonfig.h \"$(1)/usr/include/\" 2>/dev/null || true'\n"
+              lines[hit-1:hit+2] = [repl]
+              open(p, "w").write("".join(lines))
+              print("已把硬编码的 $(GNU_TARGET_NAME)* 拷贝改成容错 glob")
+          PY
+          echo "--- 加固后的 libffi InstallDev"
+          sed -n '/InstallDev/,+24p' package/libs/libffi/Makefile | grep -n "fficonfig" || true
+          grep -q "2>/dev/null || true" package/libs/libffi/Makefile || { echo "::error::libffi 加固没生效"; exit 1; }
+
       - name: Drop in FanchmWrt packages and feed
         run: |
           # 内核模块 fwx、守护进程 fwxd、公共库都在 fcm 项目的 package/fcm 里
@@ -169,7 +197,7 @@ jobs:
       - name: Configure target
         run: |
           cd /tmp/pw
-          cp "configs/${{ env.TARGET }}.config" .config
+          cp "configs/${{ env.FW_TARGET }}.config" .config
 
           enable_pkg() {
             key="CONFIG_PACKAGE_$1"
@@ -305,7 +333,6 @@ jobs:
           ps 2>/dev/null | grep -w fwxd | grep -v grep || echo "  ! fwxd 没在跑"
           echo "重新登录 LuCI，菜单里应该出现 FanchmWrt 相关页面。"
           EOS
-          sed -i 's/^          //' "$OUT/install.sh"
           chmod +x "$OUT/install.sh"
 
           cat > "$OUT/README.md" <<'EOS'
@@ -339,7 +366,6 @@ jobs:
           - 本包不含 fastnat 页面（它依赖的 `kmod-shortcut-fe` 在当前 feed 里不存在）。
           - 装完页面 404，先确认 `apk list luci-compat` 装上了，再清浏览器缓存。
           EOS
-          sed -i 's/^          //' "$OUT/README.md"
 
           HOSTAPK=$(find staging_dir -type f -name apk -perm -u+x 2>/dev/null | head -1)
           if [ -n "$HOSTAPK" ]; then
@@ -354,8 +380,8 @@ jobs:
 
           cd /tmp/out
           KV=$(grep -m1 'LINUX_VERSION-6.18' include/kernel-version.mk | cut -d= -f2 | tr -d ' ')
-          zip -qr "/tmp/fcm-plugins-${{ env.TARGET }}-${KV}.zip" fcm-plugins
-          tar -czf "/tmp/fcm-plugins-${{ env.TARGET }}-${KV}.tar.gz" fcm-plugins
+          zip -qr "/tmp/fcm-plugins-${{ env.FW_TARGET }}-${KV}.zip" fcm-plugins
+          tar -czf "/tmp/fcm-plugins-${{ env.FW_TARGET }}-${KV}.tar.gz" fcm-plugins
           ls -lh /tmp/fcm-plugins-*
 
       - name: Mark sources as built
@@ -375,7 +401,7 @@ jobs:
         run: |
           cd /tmp/pw
           KV=$(grep -m1 'LINUX_VERSION-6.18' include/kernel-version.mk | cut -d= -f2 | tr -d ' ')
-          TAG="fcm-plugins-${{ env.TARGET }}-${KV}"
+          TAG="fcm-plugins-${{ env.FW_TARGET }}-${KV}"
           NOTES=/tmp/notes.md
           {
             cat /tmp/out/fcm-plugins/build-info.txt
@@ -390,7 +416,7 @@ jobs:
             gh release edit "$TAG" --notes-file "$NOTES" --latest
           else
             gh release create "$TAG" /tmp/fcm-plugins-*.zip /tmp/fcm-plugins-*.tar.gz \
-              --title "FanchmWrt 插件 ${{ env.TARGET }} / 内核 ${KV}" \
+              --title "FanchmWrt 插件 ${{ env.FW_TARGET }} / 内核 ${KV}" \
               --notes-file "$NOTES" --latest
           fi
           gh release view "$TAG" --json name,assets --jq '.name, (.assets[].name)' || true
@@ -398,7 +424,7 @@ jobs:
       - name: Upload bundle
         uses: actions/upload-artifact@v4
         with:
-          name: fcm-plugins-${{ env.TARGET }}
+          name: fcm-plugins-${{ env.FW_TARGET }}
           path: |
             /tmp/fcm-plugins-*.zip
             /tmp/fcm-plugins-*.tar.gz
