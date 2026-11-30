@@ -1,0 +1,136 @@
+name: Diagnose fwx build failure verbosely
+
+on:
+  push:
+    paths:
+      - '.github/workflows/diag-fwx.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  PONWRT_REF: master
+  TARGET: an7581
+
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd zip
+
+      - name: Clone ponwrt
+        run: |
+          git init -q /tmp/pw
+          git -C /tmp/pw remote add origin https://github.com/pbs05/ponwrt.git
+          git -C /tmp/pw fetch -q --depth=1 origin "$PONWRT_REF"
+          git -C /tmp/pw checkout -q FETCH_HEAD
+          git -C /tmp/pw tag -f v0.0.0-build >/dev/null 2>&1 || true
+          echo "ponwrt HEAD: $(git -C /tmp/pw rev-parse --short HEAD)"
+
+      - name: Drop in FanchmWrt packages and feed
+        run: |
+          git clone -q --depth=1 --branch ponwrt26.10 --filter=blob:none --sparse \
+            https://github.com/destan19/ponwrt-fcm.git /tmp/fcm
+          git -C /tmp/fcm sparse-checkout set package/fcm >/dev/null
+          cp -r /tmp/fcm/package/fcm /tmp/pw/package/fcm
+          sed -i 's|DEPENDS:=+kmod-ipt-conntrack|DEPENDS:=+kmod-nf-conntrack|' /tmp/pw/package/fcm/fwx/Makefile
+          cd /tmp/pw
+          grep -q "fanchmwrt" feeds.conf.default || echo "src-git fanchmwrt https://github.com/fanchmwrt/fanchmwrt-packages.git" >> feeds.conf.default
+          tail -3 feeds.conf.default
+
+      - name: Install feeds
+        run: |
+          cd /tmp/pw
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target
+        run: |
+          cd /tmp/pw
+          cp "configs/$TARGET.config" .config
+          for p in kmod-fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
+                   luci-app-fwx-resources luci-app-fwx-appfilter luci-app-fwx-dashboard \
+                   luci-app-fwx-dashboard-setting luci-app-fwx-feature luci-app-fwx-firewall \
+                   luci-app-fwx-mac-blacklist luci-app-fwx-macfilter luci-app-fwx-network \
+                   luci-app-fwx-record luci-app-fwx-record-whitelist luci-app-fwx-session-stat \
+                   luci-app-fwx-system luci-app-fwx-traffic-stat luci-app-fwx-user \
+                   luci-app-fwx-user-record luci-app-fwx-wireless luci-app-fwx-app-center; do
+            key="CONFIG_PACKAGE_$p"
+            sed -i "s|^# *${key} is not set$|${key}=y|" .config
+            grep -q "^${key}=y" .config || echo "${key}=y" >> .config
+          done
+          make defconfig
+          grep -E "^CONFIG_PACKAGE_(kmod-fwx|fwxd|libfwx_common|luci-app-fwx)" .config | sed 's/=y//'
+          echo "--- libffi/apk 状态"
+          grep -E "CONFIG_PACKAGE_libffi|^CONFIG_USE_APK" .config || true
+
+      - name: Build host tools and toolchain
+        run: |
+          cd /tmp/pw
+          make -j"$(nproc)" tools/install
+          make -j"$(nproc)" toolchain/install
+          echo "--- host bin"
+          ls staging_dir/host/bin | head -10
+          staging_dir/toolchain-*/bin/*-gcc --version | head -1
+
+      - name: Build kernel
+        run: |
+          cd /tmp/pw
+          if ! make -j"$(nproc)" target/linux/compile; then
+            echo "::warning::内核编译失败，单线程重跑"
+            make -j1 target/linux/compile V=sc
+          fi
+
+      - name: Build fwx verbosely parallel
+        run: |
+          cd /tmp/pw
+          set +e
+          make -j"$(nproc)" package/fwx/compile V=s > /tmp/fwx.log 2>&1
+          echo "parallel rc=$?"
+          echo "=== tail 200"
+          tail -200 /tmp/fwx.log
+          echo "=== 关键字"
+          grep -n -iE "error|failed|No such file|Hash mismatch|cannot|Permission denied" /tmp/fwx.log | tail -80
+          echo "=== dl 里的 libffi/lua"
+          ls -l dl/ | grep -iE "libffi|lua" || echo "(none)"
+          echo "=== libffi config.log"
+          for f in $(find build_dir -path '*libffi-3.8.0*' -name config.log 2>/dev/null); do echo "---- $f"; tail -60 "$f"; done
+          exit 0
+
+      - name: Serial libffi rebuild
+        if: always()
+        run: |
+          cd /tmp/pw
+          set +e
+          make -j1 package/libs/libffi/compile V=sc > /tmp/ffi-serial.log 2>&1
+          echo "serial rc=$?"
+          tail -80 /tmp/ffi-serial.log
+          echo "=== dl 里的 libffi"
+          ls -l dl/ | grep -i libffi || echo "(none)"
+          exit 0
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fwx-diag-logs
+          path: |
+            /tmp/fwx.log
+            /tmp/ffi-serial.log
+          if-no-files-found: warn
