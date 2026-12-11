@@ -182,6 +182,19 @@ jobs:
           grep -n 'DEPENDS' /tmp/pw/package/fcm/fwx/Makefile
           find /tmp/pw/package/fcm -maxdepth 1 -mindepth 1 -type d -printf '  %f\n'
 
+          # fwx 内核模块依赖一个给 struct nf_conn 加 fwx_data 字段的内核补丁；
+          # pbs05/ponwrt master 不带这个补丁，必须在内核编译前投到 generic hack 目录，
+          # 否则 fwx.ko 会报 "struct nf_conn has no member named fwx_data"
+          KPATCH_URL="https://raw.githubusercontent.com/destan19/ponwrt-fcm/ponwrt26.10/target/linux/generic/hack-6.18/951-fwx-nf-conn-struct-user-hook.patch"
+          KPATCH_DST=/tmp/pw/target/linux/generic/hack-6.18
+          mkdir -p "$KPATCH_DST"
+          curl -fsSL --max-time 30 "$KPATCH_URL" -o "$KPATCH_DST/951-fwx-nf-conn-struct-user-hook.patch"
+          grep -q "fwx_data" "$KPATCH_DST/951-fwx-nf-conn-struct-user-hook.patch" \
+            || { echo "::error::fwx 内核补丁内容异常（缺 fwx_data）"; exit 1; }
+          grep -q "nf_fwx_user_conn_del" "$KPATCH_DST/951-fwx-nf-conn-struct-user-hook.patch" \
+            || { echo "::error::fwx 内核补丁内容异常（缺 conn_del 钩子）"; exit 1; }
+          echo "已投放 fwx 内核补丁（$(wc -c < "$KPATCH_DST/951-fwx-nf-conn-struct-user-hook.patch") 字节）"
+
           # LuCI 页面在 fanchmwrt 的独立 feed 里
           cd /tmp/pw
           grep -q "fanchmwrt" feeds.conf.default \
@@ -240,6 +253,16 @@ jobs:
             echo "::warning::内核编译失败，下面单线程 V=sc 重跑，把真实报错打全"
             make -j1 target/linux/compile V=sc
           fi
+          # 校验 fwx 内核补丁确实进了内核头文件，别等到编 kmod 才暴雷
+          CT_HDR=$(ls build_dir/target-*/linux-*/include/net/netfilter/nf_conntrack.h 2>/dev/null | head -1)
+          if [ -z "$CT_HDR" ]; then
+            echo "::warning::没找到内核源码树，跳过 fwx_data 校验"
+          elif ! grep -q "fwx_data" "$CT_HDR"; then
+            echo "::error::内核补丁没生效：$CT_HDR 里没有 fwx_data"
+            exit 1
+          else
+            echo "内核已包含 nf_conn.fwx_data，fwx 模块可以编译"
+          fi
 
       - name: Build plugin packages
         run: |
@@ -253,7 +276,15 @@ jobs:
                  luci-app-fwx-user-record luci-app-fwx-wireless luci-app-fwx-app-center"
           for p in $PKGS; do
             echo "=== $p"
-            make -j"$(nproc)" "package/$p/compile" || { echo "::error::编 $p 失败"; exit 1; }
+            : > /tmp/pkg.log
+            if ! make -j"$(nproc)" "package/$p/compile" >> /tmp/pkg.log 2>&1; then
+              echo "::warning::$p 并行编译失败，改单线程 V=s 重跑取详细错误"
+              if ! make -j1 "package/$p/compile" V=s >> /tmp/pkg.log 2>&1; then
+                echo "::error::编 $p 失败"
+                tail -n 80 /tmp/pkg.log
+                exit 1
+              fi
+            fi
           done
 
       - name: Collect apk and write install docs
