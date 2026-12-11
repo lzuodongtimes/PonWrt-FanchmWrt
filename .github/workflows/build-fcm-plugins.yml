@@ -363,13 +363,36 @@ jobs:
           cd /tmp/pw
           OUT=/tmp/out/fcm-plugins
           mkdir -p "$OUT/apk"
-          find bin/packages -name '*.apk' -exec cp --update=none {} "$OUT/apk/" \;
+          # 包归档可能落在两处：feed 目录 bin/packages/<arch>/<feed>/，或基础包目录
+          # bin/targets/<board>/<subtarget>/packages/（kmod 属于后者）。只扫 bin/packages
+          # 会漏掉 bin/targets 下的 kmod apk，这里整棵 bin/ 树都收。
+          find bin -type f -name '*.apk' -exec cp --update=none {} "$OUT/apk/" \;
           echo "== 收集到的包：$(ls "$OUT/apk" | wc -l) 个"
           ls "$OUT/apk" | sort
 
+          # ---- 只读证据转储：kmod 到底编没编出来、落在哪个目录，缺包时好定位 ----
+          echo "=== bin 树里全部 apk（相对路径）"
+          find bin -type f -name '*.apk' -printf '%P\n' | sort || true
+          echo "=== pkginfo 里三个 kmod 的 provides"
+          for k in kmod-fwx kmod-nf-reject kmod-nf-conntrack; do
+            echo "--- $k"
+            if ls staging_dir/*/pkginfo/$k.provides 2>/dev/null; then
+              cat staging_dir/*/pkginfo/$k.provides
+            else
+              echo "(无 provides)"
+            fi
+          done
+          echo "=== build_dir 里这三个包的打包暂存目录"
+          find build_dir -type d \( -name 'ipkg-*' -o -name 'apk-*' \) 2>/dev/null \
+            | grep -E 'fwx|nf-reject|nf-conntrack' || echo "(无 kmod 打包暂存目录)"
+          echo "=== .config 里相关 PACKAGE 符号"
+          grep -E '^CONFIG_PACKAGE_(kmod-fwx|kmod-nf-reject|kmod-nf-conntrack|fwxd|libfwx_common)=y' .config || true
+          echo "=== 关键 .ko 产物"
+          find build_dir \( -name 'fwx.ko' -o -name 'nf_reject_ipv4.ko' -o -name 'nf_conntrack.ko' \) 2>/dev/null || true
+
           # 包名-版本之间是短横分隔；kmod 的包名是 kmod-fwx-*，不能用 ^fwx 去匹配
           # （会被 fwxd-* 误判通过）。这里按实际包名前缀逐个断言，缺一个就把
-          # bin/packages 下真实的 kmod 包列出来，方便定位是没编出来还是没归档。
+          # bin 树下真实的 kmod 包列出来，方便定位是没编出来还是没归档。
           MISSING=0
           for p in kmod-fwx kmod-nf-reject kmod-nf-conntrack fwxd libfwx_common \
                    luci-app-fwx-dashboard luci-app-fwx-appfilter luci-app-fwx-traffic-stat; do
@@ -381,8 +404,8 @@ jobs:
             fi
           done
           if [ "$MISSING" = 1 ]; then
-            echo "--- bin/packages 下实际打包出的 kmod 包："
-            find bin/packages -name 'kmod-*.apk' | sort || true
+            echo "--- bin 树下实际打包出的 kmod 包："
+            find bin -name 'kmod-*.apk' | sort || true
             exit 1
           fi
 
