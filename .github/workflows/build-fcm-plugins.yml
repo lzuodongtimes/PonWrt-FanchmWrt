@@ -100,6 +100,12 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
+          # runner 镜像预置的 Microsoft 源此刻 403 Forbidden（packages.microsoft.com），
+          # apt-get update 会因这个第三方源“未签名”直接 exit 100。我们要装的包全在
+          # ubuntu main/universe，先摘掉第三方（ms）源清单，不动 ubuntu 官方源。
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f -name '*.list' \
+            -exec grep -l 'packages.microsoft.com' {} \; -delete || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             asciidoc autoconf automake autopoint binutils bison build-essential \
