@@ -233,7 +233,7 @@ jobs:
           done
 
           make defconfig
-          echo "目标内核：$(grep -m1 'LINUX_VERSION-6.18' include/kernel-version.mk | cut -d= -f2 | tr -d ' ' || true)"
+          echo "目标架构：$(grep -m1 '^CONFIG_TARGET_ARCH_PACKAGES' .config | cut -d= -f2 | tr -d '\"')"
           grep -E "^CONFIG_PACKAGE_(kmod-fwx|fwxd|libfwx_common|luci-app-fwx)" .config | sed 's/=y//'
 
           for p in kmod-nf-reject kmod-nf-conntrack kmod-fwx fwxd luci-app-fwx-dashboard luci-compat luci-lib-jsonc; do
@@ -269,6 +269,48 @@ jobs:
           else
             echo "内核已包含 nf_conn.fwx_data，fwx 模块可以编译"
           fi
+
+      - name: Resolve kernel version (tag and build-info must carry the real kernel)
+        run: |
+          cd /tmp/pw
+          # 上游已把内核版本定义从 include/kernel-version.mk 搬到 target/linux/generic/kernel-<x>，
+          # 旧写法 grep include/kernel-version.mk 里的 LINUX_VERSION-6.18 永远抓不到，KV 为空，
+          # tag 会成 fcm-plugins-<target>- 这种畸形名，release create 直接 422。三级兜底：
+          KV=""
+          # ① 最可靠：真正编出来的内核源码目录名（linux-6.18.60，目录里有 Makefile）
+          for d in build_dir/target-*/linux-*/linux-[0-9]*.[0-9]*.[0-9]* ; do
+            if [ -d "$d" ] && [ -f "$d/Makefile" ]; then
+              KV=$(basename "$d"); KV=${KV#linux-}; break
+            fi
+          done
+          # ② 退路：generic 版本文件（LINUX_VERSION-6.18 = .60 → 6.18.60）
+          if [ -z "$KV" ]; then
+            for f in target/linux/generic/kernel-[0-9]* ; do
+              if [ -f "$f" ]; then
+                KV=$(awk -F= '/^LINUX_VERSION-[0-9]/ {v=$1; s=$2; gsub(/[ \t]/,"",v); gsub(/[ \t]/,"",s); sub(/^LINUX_VERSION-/,"",v); printf "%s%s", v, s; exit}' "$f")
+                [ -n "$KV" ] && break
+              fi
+            done
+          fi
+          # ③ 再退路：内核源码 Makefile 的 VERSION/PATCHLEVEL/SUBLEVEL
+          if [ -z "$KV" ]; then
+            for m in build_dir/target-*/linux-*/linux-[0-9]*/Makefile ; do
+              if [ -f "$m" ]; then
+                V=$(sed -n 's/^VERSION = //p' "$m" | head -1)
+                P=$(sed -n 's/^PATCHLEVEL = //p' "$m" | head -1)
+                S=$(sed -n 's/^SUBLEVEL = //p' "$m" | head -1)
+                if [ -n "$V" ] && [ -n "$P" ]; then KV="$V.$P.$S"; break; fi
+              fi
+            done
+          fi
+          case "$KV" in
+            ''|*[!0-9A-Za-z._-]*)
+              echo "::error::内核版本解析失败（KV='$KV'），拒绝继续打包发布"
+              exit 1
+              ;;
+          esac
+          echo "KV=$KV" >> "$GITHUB_ENV"
+          echo "解析到内核版本：$KV"
 
       - name: Build plugin packages
         run: |
@@ -321,17 +363,32 @@ jobs:
           cd /tmp/pw
           OUT=/tmp/out/fcm-plugins
           mkdir -p "$OUT/apk"
-          find bin/packages -name '*.apk' -exec cp -n {} "$OUT/apk/" \;
+          find bin/packages -name '*.apk' -exec cp --update=none {} "$OUT/apk/" \;
           echo "== 收集到的包：$(ls "$OUT/apk" | wc -l) 个"
-          ls "$OUT/apk" | sort | head -40
+          ls "$OUT/apk" | sort
 
-          for p in fwx fwxd libfwx_common luci-app-fwx-dashboard luci-app-fwx-appfilter luci-app-fwx-traffic-stat; do
-            ls "$OUT/apk" | grep -q "^${p}" || { echo "::error::缺少 $p 的 apk"; exit 1; }
+          # 包名-版本之间是短横分隔；kmod 的包名是 kmod-fwx-*，不能用 ^fwx 去匹配
+          # （会被 fwxd-* 误判通过）。这里按实际包名前缀逐个断言，缺一个就把
+          # bin/packages 下真实的 kmod 包列出来，方便定位是没编出来还是没归档。
+          MISSING=0
+          for p in kmod-fwx kmod-nf-reject kmod-nf-conntrack fwxd libfwx_common \
+                   luci-app-fwx-dashboard luci-app-fwx-appfilter luci-app-fwx-traffic-stat; do
+            if ls "$OUT/apk" | grep -qE "^${p}[-_]"; then
+              echo "  OK $p"
+            else
+              echo "::error::缺少 $p 的 apk"
+              MISSING=1
+            fi
           done
+          if [ "$MISSING" = 1 ]; then
+            echo "--- bin/packages 下实际打包出的 kmod 包："
+            find bin/packages -name 'kmod-*.apk' | sort || true
+            exit 1
+          fi
 
           {
             echo "ponwrt commit: $(git -C /tmp/pw rev-parse --short HEAD)"
-            echo "kernel: $(grep -m1 'LINUX_VERSION-6.18' include/kernel-version.mk | cut -d= -f2 | tr -d ' ')"
+            echo "kernel: ${KV}"
             echo "arch: $(grep -m1 '^CONFIG_TARGET_ARCH_PACKAGES' .config | cut -d= -f2)"
             echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > "$OUT/build-info.txt"
@@ -430,7 +487,9 @@ jobs:
           HOSTAPK=$(find staging_dir -type f -name apk -perm -u+x 2>/dev/null | head -1)
           if [ -n "$HOSTAPK" ]; then
             ARCH=$(grep -m1 '^CONFIG_TARGET_ARCH_PACKAGES' .config | cut -d= -f2 | tr -d '"')
-            "$HOSTAPK" index --rewrite-arch "$ARCH" -o "$OUT/apk/APKINDEX.tar.gz" "$OUT/apk"/*.apk \
+            # 单独编出来的包没有固件签名密钥，host apk 默认校验签名会把每个包都判成
+            # UNTRUSTED、拒绝建索引；这里和 install.sh 一样放宽到允许未签名包。
+            "$HOSTAPK" --allow-untrusted index --rewrite-arch "$ARCH" -o "$OUT/apk/APKINDEX.tar.gz" "$OUT/apk"/*.apk \
               && echo "已生成 APKINDEX（$ARCH）" \
               || echo "::warning::APKINDEX 生成失败，安装脚本会退化为整包安装"
           else
@@ -439,7 +498,6 @@ jobs:
           ls -l "$OUT"
 
           cd /tmp/out
-          KV=$(grep -m1 'LINUX_VERSION-6.18' /tmp/pw/include/kernel-version.mk | cut -d= -f2 | tr -d ' ')
           [ -n "$KV" ] || { echo "::error::取不到内核版本号，包名会非法"; exit 1; }
           zip -qr "/tmp/fcm-plugins-${{ env.FW_TARGET }}-${KV}.zip" fcm-plugins
           tar -czf "/tmp/fcm-plugins-${{ env.FW_TARGET }}-${KV}.tar.gz" fcm-plugins
@@ -459,11 +517,18 @@ jobs:
       - name: Publish to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # gh 默认从当前目录的 git remote 推断仓库；原实现 cd 到了 /tmp/pw（pbs05/ponwrt），
+          # 会去动上游仓库的 release，token 无权限 → HTTP 403。这里显式钉死本仓库。
+          GH_REPO: ${{ github.repository }}
         run: |
-          cd /tmp/pw
-          KV=$(grep -m1 'LINUX_VERSION-6.18' /tmp/pw/include/kernel-version.mk | cut -d= -f2 | tr -d ' ')
-          [ -n "$KV" ] || { echo "::error::取不到内核版本号，包名会非法"; exit 1; }
+          [ -n "$KV" ] || { echo "::error::KV 为空，tag 会畸形，拒绝发布"; exit 1; }
           TAG="fcm-plugins-${{ env.FW_TARGET }}-${KV}"
+          case "$TAG" in
+            *[!0-9A-Za-z._-]*|*-)
+              echo "::error::非法 tag 名：'$TAG'（只允许字母数字 . _ -，且不能以 - 结尾）"
+              exit 1
+              ;;
+          esac
           NOTES=/tmp/notes.md
           {
             cat /tmp/out/fcm-plugins/build-info.txt
@@ -472,16 +537,17 @@ jobs:
             echo "安装：解压后 sh install.sh（脚本会先对比内核版本再装）"
           } > "$NOTES"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "已有 $TAG，覆盖里面的产物"
-            gh release upload "$TAG" /tmp/fcm-plugins-*.zip /tmp/fcm-plugins-*.tar.gz --clobber
-            gh release edit "$TAG" --notes-file "$NOTES" --latest
+            gh release upload "$TAG" /tmp/fcm-plugins-*.zip /tmp/fcm-plugins-*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes-file "$NOTES" --latest --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" /tmp/fcm-plugins-*.zip /tmp/fcm-plugins-*.tar.gz \
               --title "FanchmWrt 插件 ${{ env.FW_TARGET }} / 内核 ${KV}" \
-              --notes-file "$NOTES" --latest
+              --notes-file "$NOTES" --latest \
+              --repo "$GITHUB_REPOSITORY"
           fi
-          gh release view "$TAG" --json name,assets --jq '.name, (.assets[].name)' || true
+          gh release view "$TAG" --json name,assets --jq '.name, (.assets[].name)' --repo "$GITHUB_REPOSITORY" || true
 
       - name: Upload bundle
         uses: actions/upload-artifact@v4
