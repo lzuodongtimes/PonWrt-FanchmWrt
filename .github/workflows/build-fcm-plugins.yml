@@ -176,9 +176,11 @@ jobs:
             https://github.com/destan19/ponwrt-fcm.git /tmp/fcm
           git -C /tmp/fcm sparse-checkout set package/fcm >/dev/null
           cp -r /tmp/fcm/package/fcm /tmp/pw/package/fcm
-          # 我们固件只跑 nftables/firewall4，没装 iptables；fwx 代码实际只用 nf_conntrack，
-          # 把依赖从 kmod-ipt-conntrack 改成 kmod-nf-conntrack，否则 Kconfig 会把 kmod-fwx 丢掉
-          sed -i 's|DEPENDS:=+kmod-ipt-conntrack|DEPENDS:=+kmod-nf-conntrack|' /tmp/pw/package/fcm/fwx/Makefile
+          # 我们固件只跑 nftables/firewall4，没装 iptables；fwx 代码实际只用 nf_conntrack。
+          # 另外 fwx_main.c 调了 nf_send_reset，这个符号由 nf_reject_ipv4.ko（kmod-nf-reject）
+          # 导出；依赖必须同时带上 nf-conntrack 和 nf-reject，否则打包时报
+          # "missing dependencies for nf_reject_ipv4.ko"，kmod-fwx 出不了 apk。
+          sed -i 's|^DEPENDS:=.*|DEPENDS:=+kmod-nf-conntrack +kmod-nf-reject|' /tmp/pw/package/fcm/fwx/Makefile
           grep -n 'DEPENDS' /tmp/pw/package/fcm/fwx/Makefile
           find /tmp/pw/package/fcm -maxdepth 1 -mindepth 1 -type d -printf '  %f\n'
 
@@ -186,7 +188,10 @@ jobs:
           # pbs05/ponwrt master 不带这个补丁，必须在内核编译前投到 generic hack 目录，
           # 否则 fwx.ko 会报 "struct nf_conn has no member named fwx_data"
           KPATCH_URL="https://raw.githubusercontent.com/destan19/ponwrt-fcm/ponwrt26.10/target/linux/generic/hack-6.18/951-fwx-nf-conn-struct-user-hook.patch"
-          KPATCH_DST=/tmp/pw/target/linux/generic/hack-6.18
+          KPATCH_BASE=/tmp/pw/target/linux/generic
+          KPATCH_DST=$(ls -d "$KPATCH_BASE"/hack-6.18 2>/dev/null | head -1)
+          [ -z "$KPATCH_DST" ] && KPATCH_DST=$(ls -d "$KPATCH_BASE"/hack-6.* 2>/dev/null | sort | tail -1)
+          [ -z "$KPATCH_DST" ] && KPATCH_DST="$KPATCH_BASE/hack-6.18"
           mkdir -p "$KPATCH_DST"
           curl -fsSL --max-time 30 "$KPATCH_URL" -o "$KPATCH_DST/951-fwx-nf-conn-struct-user-hook.patch"
           grep -q "fwx_data" "$KPATCH_DST/951-fwx-nf-conn-struct-user-hook.patch" \
@@ -217,7 +222,7 @@ jobs:
             sed -i "s|^# *${key} is not set$|${key}=y|" .config
             grep -q "^${key}=y" .config || echo "${key}=y" >> .config
           }
-          for p in kmod-fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
+          for p in kmod-nf-reject kmod-nf-conntrack kmod-fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
                    luci-app-fwx-resources luci-app-fwx-appfilter luci-app-fwx-dashboard \
                    luci-app-fwx-dashboard-setting luci-app-fwx-feature luci-app-fwx-firewall \
                    luci-app-fwx-mac-blacklist luci-app-fwx-macfilter luci-app-fwx-network \
@@ -231,7 +236,7 @@ jobs:
           echo "目标内核：$(grep -m1 'LINUX_VERSION-6.18' include/kernel-version.mk | cut -d= -f2 | tr -d ' ' || true)"
           grep -E "^CONFIG_PACKAGE_(kmod-fwx|fwxd|libfwx_common|luci-app-fwx)" .config | sed 's/=y//'
 
-          for p in kmod-fwx fwxd luci-app-fwx-dashboard luci-compat luci-lib-jsonc; do
+          for p in kmod-nf-reject kmod-nf-conntrack kmod-fwx fwxd luci-app-fwx-dashboard luci-compat luci-lib-jsonc; do
             grep -q "^CONFIG_PACKAGE_${p}=y" .config || { echo "::error::$p 没能进 .config"; exit 1; }
           done
 
@@ -254,7 +259,8 @@ jobs:
             make -j1 target/linux/compile V=sc
           fi
           # 校验 fwx 内核补丁确实进了内核头文件，别等到编 kmod 才暴雷
-          CT_HDR=$(ls build_dir/target-*/linux-*/include/net/netfilter/nf_conntrack.h 2>/dev/null | head -1)
+          # build_dir 下内核源码可能再嵌套 target/profile/版本号几层，用 find 兜底
+          CT_HDR=$(find build_dir/target-* -path '*include/net/netfilter/nf_conntrack.h' -type f 2>/dev/null | head -1)
           if [ -z "$CT_HDR" ]; then
             echo "::warning::没找到内核源码树，跳过 fwx_data 校验"
           elif ! grep -q "fwx_data" "$CT_HDR"; then
@@ -267,7 +273,7 @@ jobs:
       - name: Build plugin packages
         run: |
           cd /tmp/pw
-          PKGS="fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
+          PKGS="kmod-nf-reject kmod-nf-conntrack fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
                  luci-app-fwx-resources luci-app-fwx-appfilter luci-app-fwx-dashboard \
                  luci-app-fwx-dashboard-setting luci-app-fwx-feature luci-app-fwx-firewall \
                  luci-app-fwx-mac-blacklist luci-app-fwx-macfilter luci-app-fwx-network \
@@ -327,7 +333,7 @@ jobs:
           fi
           command -v apk >/dev/null 2>&1 || { echo "这台设备不是 apk 包管理器，本脚本不适用"; exit 1; }
 
-          PKGS="kmod-fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
+          PKGS="kmod-nf-reject kmod-nf-conntrack kmod-fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
           luci-app-fwx-resources luci-app-fwx-appfilter luci-app-fwx-dashboard \
           luci-app-fwx-dashboard-setting luci-app-fwx-feature luci-app-fwx-firewall \
           luci-app-fwx-mac-blacklist luci-app-fwx-macfilter luci-app-fwx-network \
@@ -410,7 +416,8 @@ jobs:
           ls -l "$OUT"
 
           cd /tmp/out
-          KV=$(grep -m1 'LINUX_VERSION-6.18' include/kernel-version.mk | cut -d= -f2 | tr -d ' ')
+          KV=$(grep -m1 'LINUX_VERSION-6.18' /tmp/pw/include/kernel-version.mk | cut -d= -f2 | tr -d ' ')
+          [ -n "$KV" ] || { echo "::error::取不到内核版本号，包名会非法"; exit 1; }
           zip -qr "/tmp/fcm-plugins-${{ env.FW_TARGET }}-${KV}.zip" fcm-plugins
           tar -czf "/tmp/fcm-plugins-${{ env.FW_TARGET }}-${KV}.tar.gz" fcm-plugins
           ls -lh /tmp/fcm-plugins-*
@@ -431,7 +438,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd /tmp/pw
-          KV=$(grep -m1 'LINUX_VERSION-6.18' include/kernel-version.mk | cut -d= -f2 | tr -d ' ')
+          KV=$(grep -m1 'LINUX_VERSION-6.18' /tmp/pw/include/kernel-version.mk | cut -d= -f2 | tr -d ' ')
+          [ -n "$KV" ] || { echo "::error::取不到内核版本号，包名会非法"; exit 1; }
           TAG="fcm-plugins-${{ env.FW_TARGET }}-${KV}"
           NOTES=/tmp/notes.md
           {
