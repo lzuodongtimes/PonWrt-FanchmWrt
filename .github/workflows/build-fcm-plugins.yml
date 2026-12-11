@@ -273,7 +273,30 @@ jobs:
       - name: Build plugin packages
         run: |
           cd /tmp/pw
-          PKGS="kmod-nf-reject kmod-nf-conntrack fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
+          # 基础内核模块（nf-reject / nf-conntrack）不是独立包目录：它们都登记在共享的
+          # package/kernel/linux 下面。顶层单包规则别名只按包目录名生成，基础 kmod 共享
+          # kernel/linux 目录，所以根本不存在 package/kmod-nf-reject/compile 这个 make
+          # 目标（之前单线程 V=s 重试仍报 No rule to make target，就是这个原因）。
+          # 必须先经共享目录把已选中的内核模块打包，它们的 .ko 才会写进
+          # staging_dir/.../pkginfo/*.provides；后面 fwx 打包时的缺依赖校验认的就是这份
+          # provides 清单。
+          echo "=== 打包基础内核模块（共享目录 package/kernel/linux）"
+          : > /tmp/kmod.log
+          if ! make -j"$(nproc)" package/kernel/linux/compile >> /tmp/kmod.log 2>&1; then
+            echo "::warning::基础内核模块并行打包失败，单线程 V=s 重跑取详细错误"
+            if ! make -j1 package/kernel/linux/compile V=s >> /tmp/kmod.log 2>&1; then
+              echo "::error::基础内核模块打包失败"
+              tail -n 80 /tmp/kmod.log
+              exit 1
+            fi
+          fi
+          for k in kmod-nf-reject kmod-nf-conntrack; do
+            ls staging_dir/*/pkginfo/$k.provides 2>/dev/null \
+              || { echo "::error::$k 的 provides 没生成，fwx 缺依赖校验会挂"; tail -n 60 /tmp/kmod.log; exit 1; }
+            echo "$k provides: $(cat staging_dir/*/pkginfo/$k.provides 2>/dev/null | tr '\n' ' ')"
+          done
+
+          PKGS="fwx fwxd libfwx_common luci-compat luci-lib-jsonc \
                  luci-app-fwx-resources luci-app-fwx-appfilter luci-app-fwx-dashboard \
                  luci-app-fwx-dashboard-setting luci-app-fwx-feature luci-app-fwx-firewall \
                  luci-app-fwx-mac-blacklist luci-app-fwx-macfilter luci-app-fwx-network \
